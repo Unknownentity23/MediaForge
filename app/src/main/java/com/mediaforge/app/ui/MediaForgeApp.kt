@@ -100,6 +100,7 @@ import com.mediaforge.app.model.AppSettings
 import com.mediaforge.app.model.MediaItem
 import com.mediaforge.app.model.MediaType
 import com.mediaforge.app.model.ScraperCandidate
+import com.mediaforge.app.model.ScraperSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -162,9 +163,15 @@ fun MediaForgeApp() {
         }
     }
 
-    suspend fun scrapeAndSaveItem(item: MediaItem, tmdbId: Int, type: MediaType): MediaItem? {
+    suspend fun scrapeAndSaveItem(
+        item: MediaItem,
+        id: String,
+        source: ScraperSource,
+        type: MediaType
+    ): MediaItem? {
         return withContext(Dispatchers.IO) {
-            val meta = scraperClient.fetchDetails(tmdbId, type, item.season, item.episode, settings)
+            val effectiveType = if (source != ScraperSource.TMDB) MediaType.MOVIE else type
+            val meta = scraperClient.fetchDetails(id, source, effectiveType, item.season, item.episode, settings)
                 ?: return@withContext null
             val stream = MediaInfoExtractor.extract(item.file)
             NfoWriter.write(item, meta, stream, settings)
@@ -172,7 +179,7 @@ fun MediaForgeApp() {
             val parent = item.file.parentFile ?: return@withContext null
             var localPoster: File? = item.posterFile
 
-            if (type == MediaType.MOVIE) {
+            if (effectiveType == MediaType.MOVIE) {
                 meta.posterUrl?.let { url ->
                     val target = if (settings.useMovieDotNfo) File(parent, "poster.jpg") else File(parent, "${item.file.nameWithoutExtension}-poster.jpg")
                     if (scraperClient.downloadFile(url, target)) localPoster = target
@@ -209,13 +216,13 @@ fun MediaForgeApp() {
             }
 
             item.copy(
-                mediaType = type,
+                mediaType = effectiveType,
                 hasNfo = true,
                 hasPoster = localPoster != null,
                 posterFile = localPoster,
                 streamDetails = stream,
                 metadata = meta,
-                statusNote = "Saved NFO + Art"
+                statusNote = "Saved NFO + Art (${source.label})"
             )
         }
     }
@@ -296,7 +303,11 @@ fun MediaForgeApp() {
                         onSubtitlesClick = { launchSubtitleHandoff(context, it.file, settings.subforgePackage) },
                         onPlayClick = { openVideoFile(context, it.file) },
                         onAutoScrapeMissing = {
-                            if (settings.tmdbApiKey.isBlank()) {
+                            val useTpdb = settings.defaultScraper != ScraperSource.TMDB
+                            if (useTpdb && settings.tpdbApiToken.isBlank()) {
+                                Toast.makeText(context, "Add your ThePornDB API token in Settings first.", Toast.LENGTH_LONG).show()
+                                selectedTab = 2
+                            } else if (!useTpdb && settings.tmdbApiKey.isBlank()) {
                                 Toast.makeText(context, "Add your TMDb API key in Settings first.", Toast.LENGTH_LONG).show()
                                 selectedTab = 2
                             } else {
@@ -307,10 +318,29 @@ fun MediaForgeApp() {
                                     missing.forEachIndexed { idx, target ->
                                         busyMessage = "Scraping ${idx + 1}/${missing.size}: ${target.parsedTitle}"
                                         val firstMatch = withContext(Dispatchers.IO) {
-                                            scraperClient.search(target.parsedTitle, target.mediaType, target.parsedYear, settings).firstOrNull()
+                                            if (useTpdb) {
+                                                scraperClient.searchTpdbWithFallback(
+                                                    target.file.nameWithoutExtension,
+                                                    settings.defaultScraper,
+                                                    settings
+                                                )
+                                            } else {
+                                                scraperClient.search(
+                                                    target.parsedTitle,
+                                                    ScraperSource.TMDB,
+                                                    target.mediaType,
+                                                    target.parsedYear,
+                                                    settings
+                                                ).firstOrNull()
+                                            }
                                         }
                                         if (firstMatch != null) {
-                                            val updated = scrapeAndSaveItem(target, firstMatch.tmdbId, firstMatch.mediaType)
+                                            val updated = scrapeAndSaveItem(
+                                                target,
+                                                firstMatch.id,
+                                                firstMatch.source,
+                                                firstMatch.mediaType
+                                            )
                                             if (updated != null) {
                                                 val pos = mutable.indexOfFirst { it.id == target.id }
                                                 if (pos >= 0) mutable[pos] = updated
@@ -360,16 +390,16 @@ fun MediaForgeApp() {
                 settings = settings,
                 scraperClient = scraperClient,
                 onDismiss = { scrapingTarget = null },
-                onNeedKey = {
+                onNeedKey = { msg ->
                     scrapingTarget = null
                     selectedTab = 2
-                    Toast.makeText(context, "Enter your TMDb API key in Settings.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 },
                 onPickCandidate = { candidate ->
                     scrapingTarget = null
                     scope.launch {
                         busyMessage = "Downloading metadata & artwork for ${candidate.title}..."
-                        val updated = scrapeAndSaveItem(target, candidate.tmdbId, candidate.mediaType)
+                        val updated = scrapeAndSaveItem(target, candidate.id, candidate.source, candidate.mediaType)
                         busyMessage = null
                         if (updated != null) {
                             items = items.map { if (it.id == target.id) updated else it }
@@ -488,7 +518,7 @@ private fun LibraryScreen(
                     Text("No media scanned yet", fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "Add your Movies / TV folders and TMDb API key in Settings, then tap Refresh.",
+                        "Add your media folders and TMDb / ThePornDB API keys in Settings, then tap Refresh.",
                         color = TextMuted,
                         fontSize = 13.sp
                     )
@@ -566,7 +596,9 @@ private fun MediaCard(
                 val badge = if (item.mediaType == MediaType.TV_EPISODE && item.season != null && item.episode != null) {
                     String.format(Locale.US, "S%02dE%02d", item.season, item.episode)
                 } else {
-                    item.parsedYear?.toString() ?: "MOVIE"
+                    item.metadata?.studios?.firstOrNull()
+                        ?: item.parsedYear?.toString()
+                        ?: "VIDEO"
                 }
 
                 Text(
@@ -699,12 +731,15 @@ private fun SettingsScreen(
     onSave: (AppSettings) -> Unit
 ) {
     var tmdbKey by remember(initialSettings) { mutableStateOf(initialSettings.tmdbApiKey) }
+    var tpdbToken by remember(initialSettings) { mutableStateOf(initialSettings.tpdbApiToken) }
     var fanartProject by remember(initialSettings) { mutableStateOf(initialSettings.fanartProjectKey) }
     var fanartPersonal by remember(initialSettings) { mutableStateOf(initialSettings.fanartPersonalKey) }
+    var defaultScraper by remember(initialSettings) { mutableStateOf(initialSettings.defaultScraper) }
     var includeAdult by remember(initialSettings) { mutableStateOf(initialSettings.includeAdult) }
     var useMovieDotNfo by remember(initialSettings) { mutableStateOf(initialSettings.useMovieDotNfo) }
     var movieTemplate by remember(initialSettings) { mutableStateOf(initialSettings.movieTemplate) }
     var tvTemplate by remember(initialSettings) { mutableStateOf(initialSettings.tvTemplate) }
+    var tpdbTemplate by remember(initialSettings) { mutableStateOf(initialSettings.tpdbTemplate) }
     var subforgePackage by remember(initialSettings) { mutableStateOf(initialSettings.subforgePackage) }
     var folders by remember(initialSettings) { mutableStateOf(initialSettings.mediaFolders) }
     var manualFolder by remember { mutableStateOf("") }
@@ -714,9 +749,7 @@ private fun SettingsScreen(
             val resolved = treeUriToPath(uri)
             if (resolved != null && resolved !in folders) {
                 folders = folders + resolved
-            } else if (resolved != null) {
-                // already added
-            } else {
+            } else if (resolved == null) {
                 manualFolder = uri.path ?: ""
             }
         }
@@ -771,7 +804,27 @@ private fun SettingsScreen(
 
         HorizontalDivider()
 
-        Text("Scraper API Keys (Unfiltered)", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = AccentBlue)
+        Text("Default Scraper (Auto All & Scrape Dialog)", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = AccentBlue)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(ScraperSource.entries) { src ->
+                FilterChip(
+                    selected = defaultScraper == src,
+                    onClick = { defaultScraper = src },
+                    label = { Text(src.label) }
+                )
+            }
+        }
+
+        HorizontalDivider()
+
+        Text("Scraper API Keys", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = AccentBlue)
+        OutlinedTextField(
+            value = tpdbToken,
+            onValueChange = { tpdbToken = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("ThePornDB API Token (Bearer)") },
+            singleLine = true
+        )
         OutlinedTextField(
             value = tmdbKey,
             onValueChange = { tmdbKey = it },
@@ -796,7 +849,7 @@ private fun SettingsScreen(
 
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.weight(1f)) {
-                Text("Include Adult / Unrated Results", fontWeight = FontWeight.Medium)
+                Text("Include Adult Results on TMDb", fontWeight = FontWeight.Medium)
                 Text("Passes include_adult=true to TMDb search queries.", fontSize = 12.sp, color = TextMuted)
             }
             Switch(checked = includeAdult, onCheckedChange = { includeAdult = it })
@@ -804,8 +857,8 @@ private fun SettingsScreen(
 
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.weight(1f)) {
-                Text("Use movie.nfo instead of <filename>.nfo", fontWeight = FontWeight.Medium)
-                Text("OFF is recommended by Kodi unless every movie is in its own folder.", fontSize = 12.sp, color = TextMuted)
+                Text("Use movie.nfo instead of filename.nfo", fontWeight = FontWeight.Medium)
+                Text("Keep OFF when multiple scenes share one folder.", fontSize = 12.sp, color = TextMuted)
             }
             Switch(checked = useMovieDotNfo, onCheckedChange = { useMovieDotNfo = it })
         }
@@ -814,21 +867,27 @@ private fun SettingsScreen(
 
         Text("Rename Templates", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = AccentBlue)
         Text(
-            "Tokens: {title} {show} {year} {season2} {episode2} {epTitle} {res} {vcodec} {ext}",
+            "Tokens: {title} {show} {year} {studio} {date} {performers} {season2} {episode2} {epTitle} {res} {vcodec} {ext}",
             fontSize = 11.sp,
             color = TextMuted
+        )
+        OutlinedTextField(
+            value = tpdbTemplate,
+            onValueChange = { tpdbTemplate = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("ThePornDB Template") }
         )
         OutlinedTextField(
             value = movieTemplate,
             onValueChange = { movieTemplate = it },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("Movie Template") }
+            label = { Text("TMDb Movie Template") }
         )
         OutlinedTextField(
             value = tvTemplate,
             onValueChange = { tvTemplate = it },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("TV Show Template") }
+            label = { Text("TMDb TV Show Template") }
         )
 
         HorizontalDivider()
@@ -848,12 +907,15 @@ private fun SettingsScreen(
                 onSave(
                     AppSettings(
                         tmdbApiKey = tmdbKey,
+                        tpdbApiToken = tpdbToken,
                         fanartProjectKey = fanartProject,
                         fanartPersonalKey = fanartPersonal,
+                        defaultScraper = defaultScraper,
                         includeAdult = includeAdult,
                         useMovieDotNfo = useMovieDotNfo,
                         movieTemplate = movieTemplate,
                         tvTemplate = tvTemplate,
+                        tpdbTemplate = tpdbTemplate,
                         subforgePackage = subforgePackage,
                         mediaFolders = folders
                     )
@@ -867,35 +929,65 @@ private fun SettingsScreen(
     }
 }
 
+private data class ScraperModeOption(
+    val label: String,
+    val source: ScraperSource,
+    val mediaType: MediaType
+)
+
 @Composable
 private fun ScrapeDialog(
     item: MediaItem,
     settings: AppSettings,
     scraperClient: ScraperClient,
     onDismiss: () -> Unit,
-    onNeedKey: () -> Unit,
+    onNeedKey: (String) -> Unit,
     onPickCandidate: (ScraperCandidate) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var query by remember { mutableStateOf(item.parsedTitle) }
-    var searchType by remember { mutableStateOf(item.mediaType) }
+    val options = remember {
+        listOf(
+            ScraperModeOption("TPDB Scene", ScraperSource.TPDB_SCENE, MediaType.MOVIE),
+            ScraperModeOption("TPDB Movie", ScraperSource.TPDB_MOVIE, MediaType.MOVIE),
+            ScraperModeOption("TPDB JAV", ScraperSource.TPDB_JAV, MediaType.MOVIE),
+            ScraperModeOption("TMDb Movie", ScraperSource.TMDB, MediaType.MOVIE),
+            ScraperModeOption("TMDb TV", ScraperSource.TMDB, MediaType.TV_EPISODE)
+        )
+    }
+
+    val initialSource = settings.defaultScraper
+    val initialQuery = if (initialSource != ScraperSource.TMDB) {
+        item.file.nameWithoutExtension
+    } else {
+        item.parsedTitle
+    }
+
+    var selectedSource by remember { mutableStateOf(initialSource) }
+    var selectedMediaType by remember {
+        mutableStateOf(if (initialSource == ScraperSource.TMDB) item.mediaType else MediaType.MOVIE)
+    }
+    var query by remember { mutableStateOf(initialQuery) }
     var candidates by remember { mutableStateOf<List<ScraperCandidate>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
-    fun runSearch() {
-        if (settings.tmdbApiKey.isBlank()) {
-            onNeedKey()
+    fun runSearch(src: ScraperSource = selectedSource, type: MediaType = selectedMediaType, q: String = query) {
+        if (src == ScraperSource.TMDB && settings.tmdbApiKey.isBlank()) {
+            onNeedKey("Enter your TMDb API key in Settings.")
+            return
+        }
+        if (src != ScraperSource.TMDB && settings.tpdbApiToken.isBlank()) {
+            onNeedKey("Enter your ThePornDB API token in Settings.")
             return
         }
         scope.launch {
             loading = true
             errorMsg = null
             val res = withContext(Dispatchers.IO) {
-                scraperClient.search(query, searchType, null, settings)
+                scraperClient.search(q, src, type, null, settings)
             }
             candidates = res
-            if (res.isEmpty()) errorMsg = "No matches found. Try shortening the title."
+            if (res.isEmpty()) errorMsg = "No matches found on ${src.label}. Try editing the query or switching catalogue."
             loading = false
         }
     }
@@ -907,17 +999,26 @@ private fun ScrapeDialog(
         title = { Text("Scrape Metadata", fontWeight = FontWeight.Bold) },
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = searchType == MediaType.MOVIE,
-                        onClick = { searchType = MediaType.MOVIE },
-                        label = { Text("Movie") }
-                    )
-                    FilterChip(
-                        selected = searchType == MediaType.TV_EPISODE,
-                        onClick = { searchType = MediaType.TV_EPISODE },
-                        label = { Text("TV Show") }
-                    )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(options) { opt ->
+                        val isSelected = selectedSource == opt.source &&
+                            (opt.source != ScraperSource.TMDB || selectedMediaType == opt.mediaType)
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = {
+                                selectedSource = opt.source
+                                selectedMediaType = opt.mediaType
+                                val nextQuery = if (opt.source != ScraperSource.TMDB && query == item.parsedTitle) {
+                                    item.file.nameWithoutExtension
+                                } else {
+                                    query
+                                }
+                                query = nextQuery
+                                runSearch(opt.source, opt.mediaType, nextQuery)
+                            },
+                            label = { Text(opt.label, fontSize = 12.sp) }
+                        )
+                    }
                 }
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -926,7 +1027,7 @@ private fun ScrapeDialog(
                         onValueChange = { query = it },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
-                        label = { Text("Search title") }
+                        label = { Text("Title / filename / JAV code") }
                     )
                     Button(onClick = { runSearch() }) { Text("Go") }
                 }
@@ -951,7 +1052,7 @@ private fun ScrapeDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 AsyncImage(
-                                    model = c.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" },
+                                    model = c.posterUrl,
                                     contentDescription = c.title,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
@@ -962,8 +1063,23 @@ private fun ScrapeDialog(
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text("${c.title} (${c.year.ifBlank { "?" }})", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                    Text(c.overview, fontSize = 11.sp, color = TextMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    val subMeta = listOfNotNull(
+                                        c.studio.takeIf { it.isNotBlank() },
+                                        c.year.takeIf { it.isNotBlank() }
+                                    ).joinToString(" • ")
+                                    Text(
+                                        text = c.title,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (subMeta.isNotBlank()) {
+                                        Text(subMeta, fontSize = 11.sp, color = AccentBlue)
+                                    }
+                                    if (c.overview.isNotBlank()) {
+                                        Text(c.overview, fontSize = 11.sp, color = TextMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
                             }
                         }
