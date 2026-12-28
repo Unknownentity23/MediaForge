@@ -5,6 +5,7 @@ import com.mediaforge.app.model.CastMember
 import com.mediaforge.app.model.MediaMetadata
 import com.mediaforge.app.model.MediaType
 import com.mediaforge.app.model.ScraperCandidate
+import com.mediaforge.app.model.ScraperSource
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -29,6 +30,7 @@ class ScraperClient {
         if (cleanKey.isEmpty()) return null
 
         val requestBuilder = Request.Builder()
+            .header("Accept", "application/json")
         if (isBearerToken(cleanKey)) {
             requestBuilder.url(url)
                 .header("Authorization", "Bearer $cleanKey")
@@ -46,7 +48,56 @@ class ScraperClient {
         }
     }
 
+    private fun executeTpdb(url: String, token: String): JSONObject? {
+        val cleanToken = token.trim().removePrefix("Bearer ").trim()
+        if (cleanToken.isEmpty()) return null
+
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $cleanToken")
+            .header("Accept", "application/json")
+            .header("User-Agent", "MediaForge/1.1")
+            .build()
+
+        return client.newCall(req).execute().use { response ->
+            if (!response.isSuccessful) return null
+            val body = response.body?.string() ?: return null
+            JSONObject(body)
+        }
+    }
+
     fun search(
+        query: String,
+        source: ScraperSource,
+        mediaType: MediaType,
+        year: Int?,
+        settings: AppSettings
+    ): List<ScraperCandidate> {
+        return if (source == ScraperSource.TMDB) {
+            searchTmdb(query, mediaType, year, settings)
+        } else {
+            searchTpdb(query, source, settings)
+        }
+    }
+
+    fun searchTpdbWithFallback(
+        query: String,
+        preferred: ScraperSource,
+        settings: AppSettings
+    ): ScraperCandidate? {
+        val allTpdb = listOf(ScraperSource.TPDB_SCENE, ScraperSource.TPDB_MOVIE, ScraperSource.TPDB_JAV)
+        val ordered = buildList {
+            if (preferred in allTpdb) add(preferred)
+            allTpdb.filter { it != preferred }.forEach { add(it) }
+        }
+        for (src in ordered) {
+            val hit = searchTpdb(query, src, settings).firstOrNull()
+            if (hit != null) return hit
+        }
+        return null
+    }
+
+    private fun searchTmdb(
         query: String,
         mediaType: MediaType,
         year: Int?,
@@ -87,13 +138,14 @@ class ScraperClient {
 
             list.add(
                 ScraperCandidate(
-                    tmdbId = id,
+                    id = id.toString(),
+                    source = ScraperSource.TMDB,
                     mediaType = mediaType,
                     title = title,
                     originalTitle = originalTitle,
                     year = date.take(4),
                     overview = obj.optString("overview"),
-                    posterPath = poster,
+                    posterUrl = poster?.let { "https://image.tmdb.org/t/p/w500$it" },
                     isAdult = obj.optBoolean("adult", false)
                 )
             )
@@ -101,7 +153,135 @@ class ScraperClient {
         return list
     }
 
+    private fun searchTpdb(
+        query: String,
+        source: ScraperSource,
+        settings: AppSettings
+    ): List<ScraperCandidate> {
+        val segment = tpdbSegment(source)
+        val parseUrl = "https://api.theporndb.net/$segment".toHttpUrl().newBuilder()
+            .addQueryParameter("parse", query)
+            .addQueryParameter("limit", "25")
+            .build()
+            .toString()
+
+        var data = executeTpdb(parseUrl, settings.tpdbApiToken)?.optJSONArray("data")
+        if (data == null || data.length() == 0) {
+            val fallbackUrl = "https://api.theporndb.net/$segment".toHttpUrl().newBuilder()
+                .addQueryParameter("q", query)
+                .addQueryParameter("limit", "25")
+                .build()
+                .toString()
+            data = executeTpdb(fallbackUrl, settings.tpdbApiToken)?.optJSONArray("data")
+        }
+        if (data == null) return emptyList()
+
+        val list = mutableListOf<ScraperCandidate>()
+        for (i in 0 until data.length()) {
+            val obj = data.optJSONObject(i) ?: continue
+            val id = extractTpdbId(obj) ?: continue
+            val title = obj.optString("title").ifBlank { obj.optString("slug") }
+            val date = obj.optString("date").takeIf { it != "null" } ?: ""
+            val studio = obj.optJSONObject("site")?.optString("name")?.takeIf { it != "null" } ?: ""
+            val overview = obj.optString("description").takeIf { it != "null" } ?: ""
+            val poster = extractTpdbPoster(obj, preferLarge = false)
+
+            list.add(
+                ScraperCandidate(
+                    id = id,
+                    source = source,
+                    mediaType = MediaType.MOVIE,
+                    title = title,
+                    originalTitle = obj.optString("external_id").takeIf { it != "null" } ?: "",
+                    year = date.take(4),
+                    studio = studio,
+                    overview = overview,
+                    posterUrl = poster,
+                    isAdult = true
+                )
+            )
+        }
+        return list
+    }
+
     fun fetchDetails(
+        id: String,
+        source: ScraperSource,
+        mediaType: MediaType,
+        season: Int?,
+        episode: Int?,
+        settings: AppSettings
+    ): MediaMetadata? {
+        return if (source == ScraperSource.TMDB) {
+            val numericId = id.toIntOrNull() ?: return null
+            fetchTmdbDetails(numericId, mediaType, season, episode, settings)
+        } else {
+            fetchTpdbDetails(id, source, settings)
+        }
+    }
+
+    private fun fetchTpdbDetails(
+        id: String,
+        source: ScraperSource,
+        settings: AppSettings
+    ): MediaMetadata? {
+        val segment = tpdbSegment(source)
+        val url = "https://api.theporndb.net/$segment/$id"
+        val json = executeTpdb(url, settings.tpdbApiToken) ?: return null
+        val obj = json.optJSONObject("data") ?: json
+
+        val title = obj.optString("title").ifBlank { return null }
+        val externalCode = obj.optString("external_id").takeIf { it.isNotBlank() && it != "null" } ?: ""
+        val premiered = obj.optString("date").takeIf { it.isNotBlank() && it != "null" } ?: ""
+        val year = premiered.take(4).toIntOrNull()
+        val description = obj.optString("description").takeIf { it.isNotBlank() && it != "null" } ?: ""
+        val durationSec = obj.optInt("duration", 0)
+        val runtimeMin = if (durationSec > 0) (durationSec + 30) / 60 else 0
+        val rating = obj.optDouble("rating", 0.0).takeIf { !it.isNaN() } ?: 0.0
+
+        val studioName = obj.optJSONObject("site")?.optString("name")?.takeIf { it.isNotBlank() && it != "null" }
+        val studios = listOfNotNull(studioName)
+
+        val tags = parseNameArray(obj.optJSONArray("tags"))
+        val cast = mutableListOf<CastMember>()
+        val perfArray = obj.optJSONArray("performers")
+        if (perfArray != null) {
+            for (i in 0 until perfArray.length()) {
+                val p = perfArray.optJSONObject(i) ?: continue
+                val parent = p.optJSONObject("parent")
+                val name = parent?.optString("name")?.takeIf { it.isNotBlank() && it != "null" }
+                    ?: p.optString("name").takeIf { it.isNotBlank() && it != "null" }
+                    ?: continue
+                val thumb = parent?.optString("image")?.takeIf { it.isNotBlank() && it != "null" }
+                    ?: p.optString("image").takeIf { it.isNotBlank() && it != "null" }
+                cast.add(CastMember(name = name, role = "Performer", thumbUrl = thumb))
+            }
+        }
+
+        val posterUrl = extractTpdbPoster(obj, preferLarge = true)
+        val fanartUrl = extractTpdbBackground(obj)
+
+        return MediaMetadata(
+            source = source,
+            sourceId = extractTpdbId(obj) ?: id,
+            title = title,
+            originalTitle = externalCode,
+            plot = description,
+            year = year,
+            premiered = premiered,
+            rating = rating,
+            runtimeMinutes = runtimeMin,
+            genres = tags.take(8),
+            tags = tags,
+            studios = studios,
+            posterUrl = posterUrl,
+            fanartUrl = fanartUrl,
+            cast = cast,
+            isAdult = true
+        )
+    }
+
+    private fun fetchTmdbDetails(
         tmdbId: Int,
         mediaType: MediaType,
         season: Int?,
@@ -187,6 +367,8 @@ class ScraperClient {
         }
 
         return MediaMetadata(
+            source = ScraperSource.TMDB,
+            sourceId = tmdbId.toString(),
             tmdbId = tmdbId,
             imdbId = imdbId,
             tvdbId = tvdbId,
@@ -270,10 +452,58 @@ class ScraperClient {
         return null
     }
 
+    private fun tpdbSegment(source: ScraperSource): String = when (source) {
+        ScraperSource.TPDB_MOVIE -> "movies"
+        ScraperSource.TPDB_JAV -> "jav"
+        else -> "scenes"
+    }
+
+    private fun extractTpdbId(obj: JSONObject): String? {
+        val primary = obj.optString("id").takeIf { it.isNotBlank() && it != "null" }
+        if (primary != null) return primary
+        val alt = obj.optString("_id").takeIf { it.isNotBlank() && it != "null" }
+        if (alt != null) return alt
+        return obj.optString("slug").takeIf { it.isNotBlank() && it != "null" }
+    }
+
+    private fun extractTpdbPoster(obj: JSONObject, preferLarge: Boolean): String? {
+        val posters = obj.optJSONObject("posters")
+        val candidates = if (preferLarge) {
+            listOf(
+                posters?.optString("large"),
+                obj.optString("poster"),
+                posters?.optString("medium"),
+                obj.optString("image")
+            )
+        } else {
+            listOf(
+                posters?.optString("medium"),
+                obj.optString("poster"),
+                posters?.optString("large"),
+                obj.optString("image")
+            )
+        }
+        return candidates.firstOrNull { !it.isNullOrBlank() && it != "null" }
+    }
+
+    private fun extractTpdbBackground(obj: JSONObject): String? {
+        val bg = obj.optJSONObject("background")
+        val candidates = listOf(
+            bg?.optString("full"),
+            bg?.optString("large"),
+            bg?.optString("medium"),
+            obj.optString("image")
+        )
+        return candidates.firstOrNull { !it.isNullOrBlank() && it != "null" }
+    }
+
     fun downloadFile(url: String, target: File): Boolean {
         return try {
             target.parentFile?.mkdirs()
-            val req = Request.Builder().url(url).build()
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "MediaForge/1.1")
+                .build()
             client.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) return false
                 val bytes = res.body?.bytes() ?: return false
