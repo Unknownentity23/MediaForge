@@ -4,6 +4,7 @@ import com.mediaforge.app.model.AppSettings
 import com.mediaforge.app.model.MediaItem
 import com.mediaforge.app.model.MediaType
 import com.mediaforge.app.model.RenamePreviewItem
+import com.mediaforge.app.model.ScraperSource
 import java.io.File
 import java.util.Locale
 
@@ -122,11 +123,18 @@ object BatchRenamer {
         val meta = item.metadata
         val title = sanitize(meta?.title ?: item.parsedTitle)
         val year = (meta?.year ?: item.parsedYear)?.toString() ?: "Unknown"
+        val studio = sanitize(meta?.studios?.firstOrNull() ?: "Unknown Studio")
+        val date = sanitize(meta?.premiered?.takeIf { it.isNotBlank() } ?: year)
+        val performers = sanitize(meta?.cast?.take(3)?.joinToString(", ") { it.name }.orEmpty())
         val res = item.streamDetails?.resolutionLabel?.takeIf { it.isNotBlank() } ?: ""
         val vcodec = item.streamDetails?.videoCodec?.uppercase(Locale.US) ?: ""
         val ext = item.file.extension.lowercase(Locale.US)
 
-        var template = if (item.mediaType == MediaType.MOVIE) settings.movieTemplate else settings.tvTemplate
+        var template = when {
+            meta != null && meta.source != ScraperSource.TMDB -> settings.tpdbTemplate
+            item.mediaType == MediaType.MOVIE -> settings.movieTemplate
+            else -> settings.tvTemplate
+        }
         val season = meta?.seasonNumber ?: item.season ?: 1
         val episode = meta?.episodeNumber ?: item.episode ?: 1
         val epTitle = sanitize(meta?.episodeTitle ?: "Episode $episode")
@@ -135,6 +143,9 @@ object BatchRenamer {
             .replace("{title}", title)
             .replace("{show}", title)
             .replace("{year}", year)
+            .replace("{studio}", studio)
+            .replace("{date}", date)
+            .replace("{performers}", performers)
             .replace("{season2}", String.format(Locale.US, "%02d", season))
             .replace("{episode2}", String.format(Locale.US, "%02d", episode))
             .replace("{season}", season.toString())
@@ -144,7 +155,6 @@ object BatchRenamer {
             .replace("{vcodec}", vcodec)
             .replace("{ext}", ext)
 
-        // Clean empty brackets or trailing hyphens created when res/vcodec aren't extracted yet
         template = template
             .replace(Regex("""\[\s*]"""), "")
             .replace(Regex("""\(\s*\)"""), "")
