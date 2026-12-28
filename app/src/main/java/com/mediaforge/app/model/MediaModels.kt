@@ -7,6 +7,13 @@ enum class MediaType {
     TV_EPISODE
 }
 
+enum class ScraperSource(val label: String) {
+    TMDB("TMDb"),
+    TPDB_SCENE("TPDB Scene"),
+    TPDB_MOVIE("TPDB Movie"),
+    TPDB_JAV("TPDB JAV")
+}
+
 data class StreamDetails(
     val width: Int = 0,
     val height: Int = 0,
@@ -37,7 +44,9 @@ data class CastMember(
 )
 
 data class MediaMetadata(
-    val tmdbId: Int,
+    val source: ScraperSource = ScraperSource.TMDB,
+    val sourceId: String = "",
+    val tmdbId: Int = 0,
     val imdbId: String? = null,
     val tvdbId: Int? = null,
     val title: String,
@@ -50,6 +59,7 @@ data class MediaMetadata(
     val votes: Int = 0,
     val runtimeMinutes: Int = 0,
     val genres: List<String> = emptyList(),
+    val tags: List<String> = emptyList(),
     val studios: List<String> = emptyList(),
     val collectionName: String? = null,
     val collectionOverview: String? = null,
@@ -66,13 +76,15 @@ data class MediaMetadata(
 )
 
 data class ScraperCandidate(
-    val tmdbId: Int,
+    val id: String,
+    val source: ScraperSource,
     val mediaType: MediaType,
     val title: String,
     val originalTitle: String,
     val year: String,
+    val studio: String = "",
     val overview: String,
-    val posterPath: String?,
+    val posterUrl: String?,
     val isAdult: Boolean
 )
 
@@ -102,12 +114,15 @@ data class RenamePreviewItem(
 
 data class AppSettings(
     val tmdbApiKey: String = "",
+    val tpdbApiToken: String = "",
     val fanartProjectKey: String = "",
     val fanartPersonalKey: String = "",
+    val defaultScraper: ScraperSource = ScraperSource.TMDB,
     val includeAdult: Boolean = true,
     val useMovieDotNfo: Boolean = false,
     val movieTemplate: String = "{title} ({year})/{title} ({year}) [{res} {vcodec}].{ext}",
     val tvTemplate: String = "{show}/Season {season2}/{show} - S{season2}E{episode2} - {epTitle}.{ext}",
+    val tpdbTemplate: String = "{studio}/{studio} - {date} - {title}.{ext}",
     val subforgePackage: String = "",
     val mediaFolders: List<String> = emptyList()
 )
