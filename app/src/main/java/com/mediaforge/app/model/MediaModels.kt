@@ -9,9 +9,9 @@ enum class MediaType {
 
 enum class ScraperSource(val label: String) {
     TMDB("TMDb"),
-    TPDB_SCENE("TPDB Scene"),
-    TPDB_MOVIE("TPDB Movie"),
-    TPDB_JAV("TPDB JAV")
+    TPDB_SCENE("MetaDB Clip"),
+    TPDB_MOVIE("MetaDB Film"),
+    TPDB_JAV("MetaDB Code")
 }
 
 data class StreamDetails(
