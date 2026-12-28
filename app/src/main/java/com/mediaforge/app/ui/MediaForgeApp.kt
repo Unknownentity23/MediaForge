@@ -303,11 +303,11 @@ fun MediaForgeApp() {
                         onSubtitlesClick = { launchSubtitleHandoff(context, it.file, settings.subforgePackage) },
                         onPlayClick = { openVideoFile(context, it.file) },
                         onAutoScrapeMissing = {
-                            val useTpdb = settings.defaultScraper != ScraperSource.TMDB
-                            if (useTpdb && settings.tpdbApiToken.isBlank()) {
-                                Toast.makeText(context, "Add your ThePornDB API token in Settings first.", Toast.LENGTH_LONG).show()
+                            val useAltDb = settings.defaultScraper != ScraperSource.TMDB
+                            if (useAltDb && settings.tpdbApiToken.isBlank()) {
+                                Toast.makeText(context, "Add your MetaDB API token in Settings first.", Toast.LENGTH_LONG).show()
                                 selectedTab = 2
-                            } else if (!useTpdb && settings.tmdbApiKey.isBlank()) {
+                            } else if (!useAltDb && settings.tmdbApiKey.isBlank()) {
                                 Toast.makeText(context, "Add your TMDb API key in Settings first.", Toast.LENGTH_LONG).show()
                                 selectedTab = 2
                             } else {
@@ -318,7 +318,7 @@ fun MediaForgeApp() {
                                     missing.forEachIndexed { idx, target ->
                                         busyMessage = "Scraping ${idx + 1}/${missing.size}: ${target.parsedTitle}"
                                         val firstMatch = withContext(Dispatchers.IO) {
-                                            if (useTpdb) {
+                                            if (useAltDb) {
                                                 scraperClient.searchTpdbWithFallback(
                                                     target.file.nameWithoutExtension,
                                                     settings.defaultScraper,
@@ -518,7 +518,7 @@ private fun LibraryScreen(
                     Text("No media scanned yet", fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "Add your media folders and TMDb / ThePornDB API keys in Settings, then tap Refresh.",
+                        "Add your media folders and API keys in Settings, then tap Refresh.",
                         color = TextMuted,
                         fontSize = 13.sp
                     )
@@ -822,7 +822,7 @@ private fun SettingsScreen(
             value = tpdbToken,
             onValueChange = { tpdbToken = it },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("ThePornDB API Token (Bearer)") },
+            label = { Text("MetaDB API Token (Bearer)") },
             singleLine = true
         )
         OutlinedTextField(
@@ -849,8 +849,8 @@ private fun SettingsScreen(
 
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.weight(1f)) {
-                Text("Include Adult Results on TMDb", fontWeight = FontWeight.Medium)
-                Text("Passes include_adult=true to TMDb search queries.", fontSize = 12.sp, color = TextMuted)
+                Text("Extended Catalog Results on TMDb", fontWeight = FontWeight.Medium)
+                Text("Includes unrated and extended entries in TMDb search.", fontSize = 12.sp, color = TextMuted)
             }
             Switch(checked = includeAdult, onCheckedChange = { includeAdult = it })
         }
@@ -858,7 +858,7 @@ private fun SettingsScreen(
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.weight(1f)) {
                 Text("Use movie.nfo instead of filename.nfo", fontWeight = FontWeight.Medium)
-                Text("Keep OFF when multiple scenes share one folder.", fontSize = 12.sp, color = TextMuted)
+                Text("Keep OFF when multiple videos share one folder.", fontSize = 12.sp, color = TextMuted)
             }
             Switch(checked = useMovieDotNfo, onCheckedChange = { useMovieDotNfo = it })
         }
@@ -875,7 +875,7 @@ private fun SettingsScreen(
             value = tpdbTemplate,
             onValueChange = { tpdbTemplate = it },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("ThePornDB Template") }
+            label = { Text("MetaDB Template") }
         )
         OutlinedTextField(
             value = movieTemplate,
@@ -947,9 +947,9 @@ private fun ScrapeDialog(
     val scope = rememberCoroutineScope()
     val options = remember {
         listOf(
-            ScraperModeOption("TPDB Scene", ScraperSource.TPDB_SCENE, MediaType.MOVIE),
-            ScraperModeOption("TPDB Movie", ScraperSource.TPDB_MOVIE, MediaType.MOVIE),
-            ScraperModeOption("TPDB JAV", ScraperSource.TPDB_JAV, MediaType.MOVIE),
+            ScraperModeOption("MetaDB Clip", ScraperSource.TPDB_SCENE, MediaType.MOVIE),
+            ScraperModeOption("MetaDB Film", ScraperSource.TPDB_MOVIE, MediaType.MOVIE),
+            ScraperModeOption("MetaDB Code", ScraperSource.TPDB_JAV, MediaType.MOVIE),
             ScraperModeOption("TMDb Movie", ScraperSource.TMDB, MediaType.MOVIE),
             ScraperModeOption("TMDb TV", ScraperSource.TMDB, MediaType.TV_EPISODE)
         )
@@ -977,7 +977,7 @@ private fun ScrapeDialog(
             return
         }
         if (src != ScraperSource.TMDB && settings.tpdbApiToken.isBlank()) {
-            onNeedKey("Enter your ThePornDB API token in Settings.")
+            onNeedKey("Enter your MetaDB API token in Settings.")
             return
         }
         scope.launch {
@@ -1027,7 +1027,7 @@ private fun ScrapeDialog(
                         onValueChange = { query = it },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
-                        label = { Text("Title / filename / JAV code") }
+                        label = { Text("Title / filename / release code") }
                     )
                     Button(onClick = { runSearch() }) { Text("Go") }
                 }
