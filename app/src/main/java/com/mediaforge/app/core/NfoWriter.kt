@@ -4,6 +4,7 @@ import com.mediaforge.app.model.AppSettings
 import com.mediaforge.app.model.MediaItem
 import com.mediaforge.app.model.MediaMetadata
 import com.mediaforge.app.model.MediaType
+import com.mediaforge.app.model.ScraperSource
 import com.mediaforge.app.model.StreamDetails
 import java.io.File
 import java.util.Locale
@@ -12,7 +13,9 @@ object NfoWriter {
 
     fun write(item: MediaItem, meta: MediaMetadata, stream: StreamDetails, settings: AppSettings): File {
         val parent = item.file.parentFile ?: error("Video file has no parent folder")
-        return if (item.mediaType == MediaType.MOVIE) {
+        val writeAsMovie = meta.source != ScraperSource.TMDB || item.mediaType == MediaType.MOVIE
+
+        return if (writeAsMovie) {
             val nfoName = if (settings.useMovieDotNfo) "movie.nfo" else "${item.file.nameWithoutExtension}.nfo"
             val target = File(parent, nfoName)
             target.writeText(buildMovieXml(meta, stream), Charsets.UTF_8)
@@ -49,17 +52,25 @@ object NfoWriter {
         if (meta.plot.isNotBlank()) sb.appendLine("  <plot>${esc(meta.plot)}</plot>")
         if (meta.runtimeMinutes > 0) sb.appendLine("  <runtime>${meta.runtimeMinutes}</runtime>")
 
-        sb.appendLine("""  <uniqueid type="tmdb" default="true">${meta.tmdbId}</uniqueid>""")
-        meta.imdbId?.let { sb.appendLine("""  <uniqueid type="imdb">${esc(it)}</uniqueid>""") }
+        if (meta.source == ScraperSource.TMDB) {
+            sb.appendLine("""  <uniqueid type="tmdb" default="true">${meta.tmdbId}</uniqueid>""")
+            meta.imdbId?.let { sb.appendLine("""  <uniqueid type="imdb">${esc(it)}</uniqueid>""") }
+        } else {
+            sb.appendLine("""  <uniqueid type="tpdb" default="true">${esc(meta.sourceId)}</uniqueid>""")
+        }
 
-        sb.appendLine("  <ratings>")
-        sb.appendLine("""    <rating name="tmdb" max="10" default="true">""")
-        sb.appendLine("      <value>${String.format(Locale.US, "%.1f", meta.rating)}</value>")
-        sb.appendLine("      <votes>${meta.votes}</votes>")
-        sb.appendLine("    </rating>")
-        sb.appendLine("  </ratings>")
+        if (meta.rating > 0.0) {
+            val ratingSource = if (meta.source == ScraperSource.TMDB) "tmdb" else "tpdb"
+            sb.appendLine("  <ratings>")
+            sb.appendLine("""    <rating name="$ratingSource" max="10" default="true">""")
+            sb.appendLine("      <value>${String.format(Locale.US, "%.1f", meta.rating)}</value>")
+            sb.appendLine("      <votes>${meta.votes}</votes>")
+            sb.appendLine("    </rating>")
+            sb.appendLine("  </ratings>")
+        }
 
         meta.genres.forEach { sb.appendLine("  <genre>${esc(it)}</genre>") }
+        meta.tags.forEach { sb.appendLine("  <tag>${esc(it)}</tag>") }
         meta.studios.forEach { sb.appendLine("  <studio>${esc(it)}</studio>") }
 
         meta.collectionName?.let {
