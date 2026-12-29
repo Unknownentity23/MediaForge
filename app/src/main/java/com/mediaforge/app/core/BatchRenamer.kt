@@ -15,6 +15,48 @@ object BatchRenamer {
         "clearlogo.png", "landscape.jpg", "banner.jpg", "movie.nfo"
     )
 
+    fun renameSingleToTitle(item: MediaItem, rawNewTitle: String): Result<File> {
+        val parent = item.file.parentFile
+            ?: return Result.failure(IllegalStateException("Video has no parent folder."))
+        val cleanBase = sanitize(rawNewTitle)
+        if (cleanBase.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Enter a valid filename."))
+        }
+
+        val src = item.file
+        val ext = src.extension
+        val targetName = if (ext.isNotBlank()) "$cleanBase.$ext" else cleanBase
+        val dst = File(parent, targetName)
+
+        if (src.absolutePath == dst.absolutePath) {
+            return Result.success(src)
+        }
+        if (dst.exists() && !src.absolutePath.equals(dst.absolutePath, ignoreCase = true)) {
+            return Result.failure(IllegalStateException("A file named \"$targetName\" already exists."))
+        }
+
+        val oldBase = src.nameWithoutExtension
+        val moved = src.renameTo(dst) || copyAndDelete(src, dst)
+        if (!moved) {
+            return Result.failure(IllegalStateException("Storage refused to rename this file."))
+        }
+
+        val siblings = parent.listFiles() ?: emptyArray()
+        for (sibling in siblings) {
+            if (!sibling.isFile) continue
+            val name = sibling.name
+            if (name.startsWith(oldBase, ignoreCase = false) && name != dst.name) {
+                val suffix = name.removePrefix(oldBase)
+                if (isSidecarSuffix(suffix)) {
+                    val newSidecar = File(parent, "$cleanBase$suffix")
+                    if (!newSidecar.exists()) sibling.renameTo(newSidecar)
+                }
+            }
+        }
+
+        return Result.success(dst)
+    }
+
     fun buildPreview(items: List<MediaItem>, settings: AppSettings): List<RenamePreviewItem> {
         return items.mapNotNull { item ->
             val rootFolder = findRootFolder(item.file, settings.mediaFolders) ?: item.file.parentFile ?: return@mapNotNull null
@@ -66,12 +108,7 @@ object BatchRenamer {
                         val name = sibling.name
                         if (name.startsWith(oldBase, ignoreCase = false)) {
                             val suffix = name.removePrefix(oldBase)
-                            val lowerSuffix = suffix.lowercase()
-                            val isSidecar = sidecarExts.any { lowerSuffix.endsWith(it) } ||
-                                lowerSuffix.startsWith("-poster.") ||
-                                lowerSuffix.startsWith("-fanart.") ||
-                                lowerSuffix.startsWith("-thumb.")
-                            if (isSidecar) {
+                            if (isSidecarSuffix(suffix)) {
                                 val newSidecar = File(dst.parentFile, "$newBase$suffix")
                                 if (!newSidecar.exists()) sibling.renameTo(newSidecar)
                             }
@@ -95,6 +132,17 @@ object BatchRenamer {
             }
         }
         return success to failed
+    }
+
+    private fun isSidecarSuffix(suffix: String): Boolean {
+        val lower = suffix.lowercase(Locale.US)
+        return sidecarExts.any { lower.endsWith(it) } ||
+            lower.startsWith("-poster.") ||
+            lower.startsWith("-fanart.") ||
+            lower.startsWith("-thumb.") ||
+            lower.startsWith("-clearlogo.") ||
+            lower.startsWith("-landscape.") ||
+            lower.startsWith("-banner.")
     }
 
     private fun copyAndDelete(src: File, dst: File): Boolean {
@@ -121,8 +169,8 @@ object BatchRenamer {
 
     private fun formatTemplate(item: MediaItem, settings: AppSettings): String {
         val meta = item.metadata
-        val title = sanitize(meta?.title ?: item.parsedTitle)
-        val year = (meta?.year ?: item.parsedYear)?.toString() ?: "Unknown"
+        val title = sanitize(meta?.title ?: item.scrapedTitle ?: item.parsedTitle)
+        val year = (meta?.year ?: item.scrapedYear ?: item.parsedYear)?.toString() ?: "Unknown"
         val studio = sanitize(meta?.studios?.firstOrNull() ?: "Unknown Studio")
         val date = sanitize(meta?.premiered?.takeIf { it.isNotBlank() } ?: year)
         val performers = sanitize(meta?.cast?.take(3)?.joinToString(", ") { it.name }.orEmpty())
@@ -167,7 +215,7 @@ object BatchRenamer {
         return template.trim().trimStart('/')
     }
 
-    private fun sanitize(input: String): String {
+    fun sanitize(input: String): String {
         return input
             .replace(Regex("""[\\/:*?"<>|]"""), " ")
             .replace(Regex("""\s+"""), " ")
