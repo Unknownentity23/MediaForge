@@ -35,10 +35,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -74,6 +77,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -90,6 +94,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.mediaforge.app.core.ArtworkManager
 import com.mediaforge.app.core.BatchRenamer
 import com.mediaforge.app.core.LibraryScanner
 import com.mediaforge.app.core.MediaInfoExtractor
@@ -97,6 +103,7 @@ import com.mediaforge.app.core.NfoWriter
 import com.mediaforge.app.data.ScraperClient
 import com.mediaforge.app.data.SettingsStore
 import com.mediaforge.app.model.AppSettings
+import com.mediaforge.app.model.ArtSlot
 import com.mediaforge.app.model.MediaItem
 import com.mediaforge.app.model.MediaType
 import com.mediaforge.app.model.ScraperCandidate
@@ -106,6 +113,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.UUID
 
 private val BgDark = Color(0xFF0D1117)
 private val SurfaceDark = Color(0xFF161B22)
@@ -143,6 +151,8 @@ fun MediaForgeApp() {
     var filterMode by remember { mutableStateOf("All") }
     var searchQuery by remember { mutableStateOf("") }
     var scrapingTarget by remember { mutableStateOf<MediaItem?>(null) }
+    var renamingTarget by remember { mutableStateOf<MediaItem?>(null) }
+    var artworkTarget by remember { mutableStateOf<MediaItem?>(null) }
     var hasAllFilesAccess by remember { mutableStateOf(checkAllFilesPermission()) }
 
     fun rescan() {
@@ -215,15 +225,40 @@ fun MediaForgeApp() {
                 }
             }
 
-            item.copy(
+            var updated = item.copy(
                 mediaType = effectiveType,
+                scrapedTitle = meta.title,
+                scrapedYear = meta.year,
                 hasNfo = true,
                 hasPoster = localPoster != null,
                 posterFile = localPoster,
+                artVersion = System.currentTimeMillis(),
                 streamDetails = stream,
                 metadata = meta,
                 statusNote = "Saved NFO + Art (${source.label})"
             )
+
+            if (settings.autoRenameOnScrape) {
+                val preferredName = buildSuggestedTitle(updated, includeYear = false)
+                val renamedFile = BatchRenamer.renameSingleToTitle(updated, preferredName).getOrNull()
+                if (renamedFile != null) {
+                    val canonical = runCatching { renamedFile.canonicalPath }.getOrDefault(renamedFile.absolutePath)
+                    val refreshedPoster = ArtworkManager.findExisting(
+                        updated.copy(file = renamedFile),
+                        ArtSlot.POSTER,
+                        settings
+                    )
+                    updated = updated.copy(
+                        id = UUID.nameUUIDFromBytes(canonical.toByteArray()).toString(),
+                        file = renamedFile,
+                        posterFile = refreshedPoster,
+                        hasPoster = refreshedPoster != null,
+                        artVersion = System.currentTimeMillis()
+                    )
+                }
+            }
+
+            updated
         }
     }
 
@@ -300,6 +335,8 @@ fun MediaForgeApp() {
                         searchQuery = searchQuery,
                         onSearchChange = { searchQuery = it },
                         onScrapeClick = { scrapingTarget = it },
+                        onRenameClick = { renamingTarget = it },
+                        onArtworkClick = { artworkTarget = it },
                         onSubtitlesClick = { launchSubtitleHandoff(context, it.file, settings.subforgePackage) },
                         onPlayClick = { openVideoFile(context, it.file) },
                         onAutoScrapeMissing = {
@@ -403,7 +440,8 @@ fun MediaForgeApp() {
                         busyMessage = null
                         if (updated != null) {
                             items = items.map { if (it.id == target.id) updated else it }
-                            Toast.makeText(context, "Saved NFO & artwork for ${candidate.title}.", Toast.LENGTH_SHORT).show()
+                            val note = if (settings.autoRenameOnScrape) "Saved & renamed to ${updated.file.name}" else "Saved NFO & artwork for ${candidate.title}."
+                            Toast.makeText(context, note, Toast.LENGTH_SHORT).show()
                         } else {
                             Toast.makeText(context, "Failed to fetch details.", Toast.LENGTH_LONG).show()
                         }
@@ -411,6 +449,73 @@ fun MediaForgeApp() {
                 }
             )
         }
+
+        renamingTarget?.let { target ->
+            SingleRenameDialog(
+                item = target,
+                onDismiss = { renamingTarget = null },
+                onConfirm = { desiredName ->
+                    renamingTarget = null
+                    scope.launch {
+                        busyMessage = "Renaming ${target.file.name}..."
+                        val result = withContext(Dispatchers.IO) {
+                            BatchRenamer.renameSingleToTitle(target, desiredName)
+                        }
+                        busyMessage = null
+                        result.onSuccess { renamedFile ->
+                            val canonical = runCatching { renamedFile.canonicalPath }.getOrDefault(renamedFile.absolutePath)
+                            val updatedPoster = withContext(Dispatchers.IO) {
+                                ArtworkManager.findExisting(target.copy(file = renamedFile), ArtSlot.POSTER, settings)
+                            }
+                            val updatedItem = target.copy(
+                                id = UUID.nameUUIDFromBytes(canonical.toByteArray()).toString(),
+                                file = renamedFile,
+                                posterFile = updatedPoster,
+                                hasPoster = updatedPoster != null,
+                                artVersion = System.currentTimeMillis()
+                            )
+                            items = items.map { if (it.id == target.id) updatedItem else it }
+                            Toast.makeText(context, "Renamed to ${renamedFile.name}", Toast.LENGTH_SHORT).show()
+                        }.onFailure { err ->
+                            Toast.makeText(context, err.message ?: "Rename failed.", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            )
+        }
+
+        artworkTarget?.let { target ->
+            ArtworkManagerDialog(
+                item = target,
+                settings = settings,
+                scraperClient = scraperClient,
+                onDismiss = { artworkTarget = null },
+                onArtUpdated = {
+                    val refreshedPoster = ArtworkManager.findExisting(target, ArtSlot.POSTER, settings)
+                    val updatedItem = target.copy(
+                        posterFile = refreshedPoster,
+                        hasPoster = refreshedPoster != null,
+                        artVersion = System.currentTimeMillis()
+                    )
+                    items = items.map { if (it.id == target.id) updatedItem else it }
+                    artworkTarget = updatedItem
+                }
+            )
+        }
+    }
+}
+
+private fun buildSuggestedTitle(item: MediaItem, includeYear: Boolean): String {
+    val baseTitle = item.metadata?.title ?: item.scrapedTitle ?: item.parsedTitle
+    val year = item.metadata?.year ?: item.scrapedYear ?: item.parsedYear
+    return if (item.mediaType == MediaType.TV_EPISODE && item.season != null && item.episode != null) {
+        val epCode = String.format(Locale.US, "S%02dE%02d", item.season, item.episode)
+        val epTitle = item.metadata?.episodeTitle?.takeIf { it.isNotBlank() }
+        if (epTitle != null) "$baseTitle - $epCode - $epTitle" else "$baseTitle - $epCode"
+    } else if (includeYear && year != null) {
+        "$baseTitle ($year)"
+    } else {
+        baseTitle
     }
 }
 
@@ -454,6 +559,8 @@ private fun LibraryScreen(
     searchQuery: String,
     onSearchChange: (String) -> Unit,
     onScrapeClick: (MediaItem) -> Unit,
+    onRenameClick: (MediaItem) -> Unit,
+    onArtworkClick: (MediaItem) -> Unit,
     onSubtitlesClick: (MediaItem) -> Unit,
     onPlayClick: (MediaItem) -> Unit,
     onAutoScrapeMissing: () -> Unit,
@@ -468,7 +575,9 @@ private fun LibraryScreen(
             "No Subs" -> !item.hasSubtitle
             else -> true
         }
+        val displayTitle = item.metadata?.title ?: item.scrapedTitle ?: item.parsedTitle
         val matchesSearch = searchQuery.isBlank() ||
+            displayTitle.contains(searchQuery, ignoreCase = true) ||
             item.parsedTitle.contains(searchQuery, ignoreCase = true) ||
             item.file.name.contains(searchQuery, ignoreCase = true)
         matchesTab && matchesSearch
@@ -530,7 +639,7 @@ private fun LibraryScreen(
             }
         } else {
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 310.dp),
+                columns = GridCells.Adaptive(minSize = 320.dp),
                 contentPadding = PaddingValues(12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -539,6 +648,8 @@ private fun LibraryScreen(
                     MediaCard(
                         item = item,
                         onScrape = { onScrapeClick(item) },
+                        onRename = { onRenameClick(item) },
+                        onArtwork = { onArtworkClick(item) },
                         onSubtitles = { onSubtitlesClick(item) },
                         onPlay = { onPlayClick(item) }
                     )
@@ -552,9 +663,22 @@ private fun LibraryScreen(
 private fun MediaCard(
     item: MediaItem,
     onScrape: () -> Unit,
+    onRename: () -> Unit,
+    onArtwork: () -> Unit,
     onSubtitles: () -> Unit,
     onPlay: () -> Unit
 ) {
+    val context = LocalContext.current
+    val posterRequest = remember(item.posterFile?.absolutePath, item.artVersion) {
+        item.posterFile?.let { file ->
+            ImageRequest.Builder(context)
+                .data(file)
+                .memoryCacheKey("${file.absolutePath}_${item.artVersion}")
+                .diskCacheKey("${file.absolutePath}_${item.artVersion}")
+                .build()
+        }
+    }
+
     Card(
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
         shape = RoundedCornerShape(12.dp)
@@ -570,12 +694,13 @@ private fun MediaCard(
                     .width(74.dp)
                     .height(108.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .background(SurfaceElevated),
+                    .background(SurfaceElevated)
+                    .clickable { onArtwork() },
                 contentAlignment = Alignment.Center
             ) {
-                if (item.posterFile != null && item.posterFile.exists()) {
+                if (posterRequest != null && item.posterFile != null && item.posterFile.exists()) {
                     AsyncImage(
-                        model = item.posterFile,
+                        model = posterRequest,
                         contentDescription = item.parsedTitle,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -597,12 +722,12 @@ private fun MediaCard(
                     String.format(Locale.US, "S%02dE%02d", item.season, item.episode)
                 } else {
                     item.metadata?.studios?.firstOrNull()
-                        ?: item.parsedYear?.toString()
+                        ?: (item.metadata?.year ?: item.scrapedYear ?: item.parsedYear)?.toString()
                         ?: "VIDEO"
                 }
 
                 Text(
-                    text = item.metadata?.title ?: item.parsedTitle,
+                    text = item.metadata?.title ?: item.scrapedTitle ?: item.parsedTitle,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -628,7 +753,7 @@ private fun MediaCard(
 
                 Spacer(Modifier.height(8.dp))
 
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(
                         onClick = onScrape,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -636,11 +761,27 @@ private fun MediaCard(
                     ) {
                         Text("Scrape", fontSize = 12.sp)
                     }
+                    IconButton(onClick = onRename, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            Icons.Rounded.DriveFileRenameOutline,
+                            contentDescription = "Rename Video",
+                            tint = if (item.scrapedTitle != null || item.metadata != null) OkGreen else AccentBlue,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(onClick = onArtwork, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            Icons.Rounded.Image,
+                            contentDescription = "Manage Artwork",
+                            tint = ForgeOrange,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                     IconButton(onClick = onSubtitles, modifier = Modifier.size(34.dp)) {
                         Icon(
                             Icons.Rounded.Subtitles,
                             contentDescription = "Generate Subtitles",
-                            tint = if (item.hasSubtitle) OkGreen else ForgeOrange,
+                            tint = if (item.hasSubtitle) OkGreen else TextMuted,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -656,6 +797,298 @@ private fun MediaCard(
             }
         }
     }
+}
+
+@Composable
+private fun SingleRenameDialog(
+    item: MediaItem,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    val scrapedPlain = remember(item) { buildSuggestedTitle(item, includeYear = false) }
+    val scrapedWithYear = remember(item) { buildSuggestedTitle(item, includeYear = true) }
+    var newBaseName by remember(item) { mutableStateOf(scrapedPlain) }
+    val ext = item.file.extension
+    val cleanPreview = BatchRenamer.sanitize(newBaseName)
+    val previewFileName = if (ext.isNotBlank()) "$cleanPreview.$ext" else cleanPreview
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Rename Video File", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Current file:", fontSize = 11.sp, color = TextMuted)
+                Text(item.file.name, fontSize = 12.sp, color = Color(0xFFE6EDF3))
+
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        FilterChip(
+                            selected = newBaseName == scrapedPlain,
+                            onClick = { newBaseName = scrapedPlain },
+                            label = { Text("Scraped Name", fontSize = 12.sp) }
+                        )
+                    }
+                    if (scrapedWithYear != scrapedPlain) {
+                        item {
+                            FilterChip(
+                                selected = newBaseName == scrapedWithYear,
+                                onClick = { newBaseName = scrapedWithYear },
+                                label = { Text("Name (Year)", fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = newBaseName,
+                    onValueChange = { newBaseName = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("New video name (without .$ext)") },
+                    singleLine = true
+                )
+
+                Text(
+                    text = "→ $previewFileName",
+                    fontSize = 12.sp,
+                    color = OkGreen,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = "Matching .nfo, artwork, and subtitle sidecars in the same folder are renamed automatically.",
+                    fontSize = 11.sp,
+                    color = TextMuted
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(newBaseName) },
+                enabled = cleanPreview.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(containerColor = ForgeOrange)
+            ) {
+                Text("Rename")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun ArtworkManagerDialog(
+    item: MediaItem,
+    settings: AppSettings,
+    scraperClient: ScraperClient,
+    onDismiss: () -> Unit,
+    onArtUpdated: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var selectedSlot by remember { mutableStateOf(ArtSlot.POSTER) }
+    var imageUrl by remember { mutableStateOf("") }
+    var isWorking by remember { mutableStateOf(false) }
+    var refreshTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    val existingFile = remember(item.file.absolutePath, selectedSlot, refreshTick) {
+        ArtworkManager.findExisting(item, selectedSlot, settings)
+    }
+
+    val targetFile = remember(item.file.absolutePath, selectedSlot, settings) {
+        ArtworkManager.resolveTargetFile(item, selectedSlot, settings)
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                isWorking = true
+                val res = withContext(Dispatchers.IO) {
+                    ArtworkManager.saveFromUri(context, uri, item, selectedSlot, settings)
+                }
+                isWorking = false
+                res.onSuccess {
+                    refreshTick = System.currentTimeMillis()
+                    onArtUpdated()
+                    Toast.makeText(context, "Saved custom ${selectedSlot.label}.", Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    Toast.makeText(context, err.message ?: "Could not save image.", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("Artwork Manager", fontWeight = FontWeight.Bold)
+                Text(
+                    text = item.metadata?.title ?: item.scrapedTitle ?: item.parsedTitle,
+                    fontSize = 12.sp,
+                    color = TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(ArtSlot.entries) { slot ->
+                        FilterChip(
+                            selected = selectedSlot == slot,
+                            onClick = { selectedSlot = slot },
+                            label = { Text(slot.label, fontSize = 12.sp) }
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(170.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(SurfaceElevated),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isWorking) {
+                        CircularProgressIndicator()
+                    } else if (existingFile != null && existingFile.exists()) {
+                        val req = remember(existingFile.absolutePath, refreshTick) {
+                            ImageRequest.Builder(context)
+                                .data(existingFile)
+                                .memoryCacheKey("${existingFile.absolutePath}_$refreshTick")
+                                .diskCacheKey("${existingFile.absolutePath}_$refreshTick")
+                                .build()
+                        }
+                        AsyncImage(
+                            model = req,
+                            contentDescription = selectedSlot.label,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(Icons.Rounded.Image, contentDescription = null, tint = TextMuted, modifier = Modifier.size(36.dp))
+                            Spacer(Modifier.height(4.dp))
+                            Text("No ${selectedSlot.label} set", fontSize = 12.sp, color = TextMuted)
+                        }
+                    }
+                }
+
+                Text(
+                    text = "File: ${targetFile.name}",
+                    fontSize = 11.sp,
+                    color = TextMuted
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { imagePicker.launch(arrayOf("image/*")) },
+                        enabled = !isWorking,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Pick Image", fontSize = 12.sp)
+                    }
+                    if (existingFile != null) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    isWorking = true
+                                    val deleted = withContext(Dispatchers.IO) {
+                                        ArtworkManager.deleteArt(item, selectedSlot, settings)
+                                    }
+                                    isWorking = false
+                                    refreshTick = System.currentTimeMillis()
+                                    onArtUpdated()
+                                    val msg = if (deleted) "Removed ${selectedSlot.label}." else "Could not remove file."
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            enabled = !isWorking
+                        ) {
+                            Icon(Icons.Rounded.Delete, contentDescription = null, tint = Color(0xFFF87171), modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Remove", fontSize = 12.sp, color = Color(0xFFF87171))
+                        }
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = imageUrl,
+                        onValueChange = { imageUrl = it },
+                        modifier = Modifier.weight(1f),
+                        label = { Text("Paste image URL") },
+                        singleLine = true
+                    )
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                isWorking = true
+                                val res = withContext(Dispatchers.IO) {
+                                    ArtworkManager.saveFromUrl(scraperClient, imageUrl, item, selectedSlot, settings)
+                                }
+                                isWorking = false
+                                res.onSuccess {
+                                    imageUrl = ""
+                                    refreshTick = System.currentTimeMillis()
+                                    onArtUpdated()
+                                    Toast.makeText(context, "Downloaded custom ${selectedSlot.label}.", Toast.LENGTH_SHORT).show()
+                                }.onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "Download failed.", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
+                        enabled = !isWorking && imageUrl.isNotBlank()
+                    ) {
+                        Text("Set", fontSize = 12.sp)
+                    }
+                }
+
+                Text("Or grab a frame from this video:", fontSize = 12.sp, color = AccentBlue, fontWeight = FontWeight.Medium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf("15%" to 0.15f, "35%" to 0.35f, "60%" to 0.60f).forEach { (label, frac) ->
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    isWorking = true
+                                    val res = withContext(Dispatchers.IO) {
+                                        ArtworkManager.extractFrameFromVideo(item, selectedSlot, settings, frac)
+                                    }
+                                    isWorking = false
+                                    res.onSuccess {
+                                        refreshTick = System.currentTimeMillis()
+                                        onArtUpdated()
+                                        Toast.makeText(context, "Captured frame ($label) as ${selectedSlot.label}.", Toast.LENGTH_SHORT).show()
+                                    }.onFailure { err ->
+                                        Toast.makeText(context, err.message ?: "Frame capture failed.", Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            },
+                            enabled = !isWorking,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                        ) {
+                            Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(label, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        }
+    )
 }
 
 @Composable
@@ -737,6 +1170,7 @@ private fun SettingsScreen(
     var defaultScraper by remember(initialSettings) { mutableStateOf(initialSettings.defaultScraper) }
     var includeAdult by remember(initialSettings) { mutableStateOf(initialSettings.includeAdult) }
     var useMovieDotNfo by remember(initialSettings) { mutableStateOf(initialSettings.useMovieDotNfo) }
+    var autoRenameOnScrape by remember(initialSettings) { mutableStateOf(initialSettings.autoRenameOnScrape) }
     var movieTemplate by remember(initialSettings) { mutableStateOf(initialSettings.movieTemplate) }
     var tvTemplate by remember(initialSettings) { mutableStateOf(initialSettings.tvTemplate) }
     var tpdbTemplate by remember(initialSettings) { mutableStateOf(initialSettings.tpdbTemplate) }
@@ -849,6 +1283,14 @@ private fun SettingsScreen(
 
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.weight(1f)) {
+                Text("Auto-Rename Video on Scrape", fontWeight = FontWeight.Medium)
+                Text("Renames the video file and sidecars to the scraped title right after scraping.", fontSize = 12.sp, color = TextMuted)
+            }
+            Switch(checked = autoRenameOnScrape, onCheckedChange = { autoRenameOnScrape = it })
+        }
+
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Column(Modifier.weight(1f)) {
                 Text("Extended Catalog Results on TMDb", fontWeight = FontWeight.Medium)
                 Text("Includes unrated and extended entries in TMDb search.", fontSize = 12.sp, color = TextMuted)
             }
@@ -913,6 +1355,7 @@ private fun SettingsScreen(
                         defaultScraper = defaultScraper,
                         includeAdult = includeAdult,
                         useMovieDotNfo = useMovieDotNfo,
+                        autoRenameOnScrape = autoRenameOnScrape,
                         movieTemplate = movieTemplate,
                         tvTemplate = tvTemplate,
                         tpdbTemplate = tpdbTemplate,
