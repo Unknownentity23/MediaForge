@@ -26,6 +26,7 @@ class SettingsStore(context: Context) {
             defaultScraper = defaultScraper,
             includeAdult = prefs.getBoolean("include_adult", true),
             useMovieDotNfo = prefs.getBoolean("use_movie_dot_nfo", false),
+            autoRenameOnScrape = prefs.getBoolean("auto_rename_on_scrape", false),
             movieTemplate = prefs.getString(
                 "movie_template",
                 "{title} ({year})/{title} ({year}) [{res} {vcodec}].{ext}"
@@ -52,6 +53,7 @@ class SettingsStore(context: Context) {
             .putString("default_scraper", settings.defaultScraper.name)
             .putBoolean("include_adult", settings.includeAdult)
             .putBoolean("use_movie_dot_nfo", settings.useMovieDotNfo)
+            .putBoolean("auto_rename_on_scrape", settings.autoRenameOnScrape)
             .putString("movie_template", settings.movieTemplate.trim())
             .putString("tv_template", settings.tvTemplate.trim())
             .putString("tpdb_template", settings.tpdbTemplate.trim())
