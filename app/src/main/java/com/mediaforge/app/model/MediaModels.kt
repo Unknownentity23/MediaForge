@@ -14,6 +14,14 @@ enum class ScraperSource(val label: String) {
     TPDB_JAV("MetaDB Code")
 }
 
+enum class ArtSlot(val label: String) {
+    POSTER("Poster"),
+    FANART("Fanart"),
+    CLEARLOGO("ClearLogo"),
+    LANDSCAPE("Landscape"),
+    BANNER("Banner")
+}
+
 data class StreamDetails(
     val width: Int = 0,
     val height: Int = 0,
@@ -94,12 +102,15 @@ data class MediaItem(
     val mediaType: MediaType,
     val parsedTitle: String,
     val parsedYear: Int?,
+    val scrapedTitle: String? = null,
+    val scrapedYear: Int? = null,
     val season: Int? = null,
     val episode: Int? = null,
     val hasNfo: Boolean = false,
     val hasPoster: Boolean = false,
     val hasSubtitle: Boolean = false,
     val posterFile: File? = null,
+    val artVersion: Long = 0L,
     val streamDetails: StreamDetails? = null,
     val metadata: MediaMetadata? = null,
     val statusNote: String = ""
@@ -120,6 +131,7 @@ data class AppSettings(
     val defaultScraper: ScraperSource = ScraperSource.TMDB,
     val includeAdult: Boolean = true,
     val useMovieDotNfo: Boolean = false,
+    val autoRenameOnScrape: Boolean = false,
     val movieTemplate: String = "{title} ({year})/{title} ({year}) [{res} {vcodec}].{ext}",
     val tvTemplate: String = "{show}/Season {season2}/{show} - S{season2}E{episode2} - {epTitle}.{ext}",
     val tpdbTemplate: String = "{studio}/{studio} - {date} - {title}.{ext}",
